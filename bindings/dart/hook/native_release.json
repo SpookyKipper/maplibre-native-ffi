@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 0,
+  "tag": "patched-202612.5",
+  "version": "0.1.0",
+  "commit": "830c71b5e81f533bddac8e3d594ac07f1d66d286",
+  "platforms": [
+    {
+      "id": "android-arm64",
+      "rustTarget": "aarch64-linux-android",
+      "zigTarget": "aarch64-linux-android",
+      "android": {
+        "abi": "arm64-v8a",
+        "api": 24
+      },
+      "defaultBackend": "vulkan"
+    }
+  ],
+  "artifacts": [
+    {
+      "platform": "android-arm64",
+      "backends": ["vulkan", "opengl"],
+      "archive": "maplibre-native-c-android-arm64.tar.gz",
+      "sha256": "56451cf462688c88ad3b19e0745f4429c0b12b8ea90f41919dd83046b94f2a69"
+    }
+  ]
+}
