@@ -42,6 +42,35 @@ platform defaults to. The two defines an app sets are `release_url` here and
 `local_build` for a build on its own disk; the backend is chosen at runtime, not
 in the pubspec.
 
+## Without the GitHub CLI
+
+Git cannot attach a file to a release: a release and its assets live in the API,
+not in a ref. The hook does not need one, though — it only fetches
+`<release_url>/<tag>/<archive>` over HTTP and checks the digest — so the
+archives can live in a branch and be served by the raw host instead.
+`--assets-branch` commits them there, one directory per tag, and makes no
+release call at all:
+
+```bash
+tools/fork-release/release.sh --tag patched-202612.5 --version 0.202612.5 \
+  --assets-branch assets android-arm64
+```
+
+It needs `git`, `mise` and `python3`, no token, and it builds the assets commit
+with plumbing, so the checkout, its index, and uncommitted work are untouched.
+The pin is written exactly as in the release mode: the digest is of the
+archive's bytes, so the download is verified the same way. In the app,
+`release_url` becomes the branch's raw host:
+
+```yaml
+release_url: https://raw.githubusercontent.com/OWNER/maplibre-native-ffi/refs/heads/assets
+```
+
+A later tag adds a directory beside the earlier ones rather than replacing them,
+so a pin that names the old tag keeps working. Uploading an asset in the web UI
+reaches the same hook through `releases/download`; this mode is for a machine
+that would rather not hold a token at all.
+
 ## In the app
 
 ```yaml
