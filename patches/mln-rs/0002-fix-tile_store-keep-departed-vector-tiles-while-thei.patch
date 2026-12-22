@@ -1,0 +1,251 @@
+From 1f27f17b4549b9ae46b836a1e7b6c84c15d2cd95 Mon Sep 17 00:00:00 2001
+From: Spooky Kipper <spookykipper@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:54:53 +0000
+Subject: [PATCH 2/2] fix(tile_store): keep departed vector tiles while their
+ replacement loads
+
+The stand-in a region draws while its own tile loads is the nearest loaded
+ancestor of the cover, which the store pops back from the cache if it left.
+A tile that the cache let go of, or that a source whose cache is off
+released at once, leaves nothing to stand in: the region shows the
+background from the frame its tile leaves until the one that replaces it
+loads.
+
+A vector tile the view leaves now stays loaded, in the cover and without
+requesting anything, for as long as a replacement may still be loading. The
+zoom the map left keeps drawing through the stand-in path it already had,
+rather than the background, and it goes as the tiles that replace it load.
+A raster tile keeps fading out to its replacement instead, which holds it
+for its fade.
+
+Co-authored-by: Spooky Kipper <spookykipper@users.noreply.github.com>
+---
+ .../core/engine/src/source/tests/retention.rs | 126 ++++++++++++++++++
+ .../engine/src/tile_store/source_tiles.rs     |  41 ++++++
+ .../src/tile_store/source_tiles/cover.rs      |   3 +
+ 3 files changed, 170 insertions(+)
+
+diff --git a/crates/core/engine/src/source/tests/retention.rs b/crates/core/engine/src/source/tests/retention.rs
+index e41d6c7..6c84e0f 100644
+--- a/crates/core/engine/src/source/tests/retention.rs
++++ b/crates/core/engine/src/source/tests/retention.rs
+@@ -139,3 +139,129 @@ fn a_tile_the_view_leaves_is_held_for_its_symbols_fade() {
+     frames.update(120.0, 3.0);
+     assert!(!frames.store.has_fading_tiles(), "dropped once the fade ran");
+ }
++
++/// A tile the view leaves of a vector source stays loaded, so that a tile
++/// that replaces it, which hasn't loaded yet, shows the zoom the view left
++/// rather than the background. A raster source fades its tiles out instead.
++#[test]
++fn a_tile_the_view_leaves_stands_in_while_its_replacement_loads() {
++    let mut frames = Frames::new("mercator", Size::new(512, 512), 0);
++    frames.start_clock();
++    frames.load(0.0, 3.0);
++    let left = frames.tiles_at(3);
++    assert_eq!(4, left.len(), "the view's tiles at zoom 3");
++
++    // The tiles of the zoom the map moved to haven't loaded: those of the
++    // zoom it left stand in for them.
++    frames.advance(Duration::from_millis(100));
++    frames.update(0.0, 4.0);
++    assert_eq!(left, frames.tiles_at(3), "the left tiles stay loaded");
++    assert!(
++        frames.pyramid().rendered().any(|tile| tile.tile.id.canonical.z == 3),
++        "the left tiles draw in place of the ones that haven't loaded"
++    );
++
++    // Once the tiles that replace them load, they stay for the longest they
++    // were kept, and then go.
++    frames.answer_with(Response::no_content());
++    frames.advance(Duration::from_secs(1));
++    frames.load(0.0, 4.0);
++    assert_eq!(left, frames.tiles_at(3), "the left tiles stay for a while longer");
++    frames.advance(Duration::from_secs(3));
++    frames.update(0.0, 4.0);
++    assert!(frames.tiles_at(3).is_empty(), "the left tiles leave the cover");
++}
++
++/// A source whose cache is off keeps the tiles the view leaves just as long:
++/// it draws them in place of the tiles that haven't loaded, which it would
++/// otherwise show the background for.
++#[test]
++fn a_tile_the_view_leaves_stands_in_without_a_cache() {
++    let mut frames = Frames::new("mercator", Size::new(512, 512), 0);
++    frames.store.set_cache_enabled(false);
++    frames.start_clock();
++    frames.load(0.0, 3.0);
++    let left = frames.tiles_at(3);
++    assert_eq!(4, left.len(), "the view's tiles at zoom 3");
++
++    frames.advance(Duration::from_millis(100));
++    frames.update(0.0, 4.0);
++    assert_eq!(left, frames.tiles_at(3), "the left tiles stay loaded");
++    assert!(
++        frames.pyramid().rendered().any(|tile| tile.tile.id.canonical.z == 3),
++        "the left tiles draw in place of the ones that haven't loaded"
++    );
++}
++
++#[test]
++fn a_non_placing_source_does_not_hold_departing_tiles_for_fade() {
++    let mut frames = Frames::new("mercator", Size::new(512, 512), 0);
++    frames.load(0.0, 3.0);
++    frames.update(120.0, 3.0);
++    assert!(!frames.store.has_fading_tiles(), "circle-only sources do not hold departed tiles for placement fade");
++}
++
++/// A raster tile fades in for its layers' fade duration from the update
++/// that first shows it: from its nearest loaded parent, which stays in the
++/// cover until the fade ends, or from nothing.
++#[test]
++fn a_raster_tile_fades_in_from_its_loaded_parent() {
++    let mut frames = Frames::of(Tiled::Raster, "mercator", Size::new(512, 512), 0);
++    let start = crate::tests::start_time();
++    frames.time = Some(start);
++    frames.load(0.0, 2.0);
++    let parents = frames.tiles_at(2);
++    assert_eq!(4, parents.len(), "the view's tiles at zoom 2");
++    for tile in frames.pyramid().rendered() {
++        let fade = tile.fade.expect("a tile that just showed fades");
++        assert!(fade.fade_in && fade.parent.is_none(), "{}: {fade:?}, with no parent loaded", tile.tile.id);
++    }
++    frames.time = Some(start + Duration::from_secs(1));
++    frames.update(0.0, 2.0);
++    assert!(!frames.store.has_tile_fades(), "faded in");
++
++    let zoomed = start + Duration::from_secs(2);
++    frames.time = Some(zoomed);
++    frames.load(0.0, 3.0);
++    let fades = |frames: &Frames| -> Vec<_> {
++        frames.pyramid().rendered().map(|tile| (tile.tile.id, tile.fade.expect("a fading tile"))).collect()
++    };
++    for (id, fade) in fades(&frames) {
++        assert_eq!(3, id.canonical.z);
++        assert!(fade.fade_in, "{id}");
++        assert_eq!(Duration::ZERO, fade.elapsed, "{id}");
++        assert!(fade.parent.is_some_and(|parent| id.is_child_of(&parent)), "{id} fades from {:?}", fade.parent);
++    }
++
++    frames.time = Some(zoomed + Duration::from_millis(100));
++    frames.update(0.0, 3.0);
++    assert!(fades(&frames).iter().all(|(_, fade)| fade.elapsed == Duration::from_millis(100)));
++    assert_eq!(parents, frames.tiles_at(2), "the parents stay while their children fade in");
++
++    frames.time = Some(zoomed + Duration::from_millis(300));
++    frames.update(0.0, 3.0);
++    assert!(!frames.store.has_tile_fades(), "faded in");
++    assert_eq!(Vec::<CanonicalTileID>::new(), frames.tiles_at(2), "the parents leave the cover");
++}
++
++/// Zoomed back out to tiles that have faded in before, the raster tiles
++/// rendered meanwhile fade out to them again as they fade back in.
++#[test]
++fn zooming_back_out_fades_to_the_parents_again() {
++    let mut frames = Frames::of(Tiled::Raster, "mercator", Size::new(512, 512), 0);
++    let start = crate::tests::start_time();
++    frames.time = Some(start);
++    frames.load(0.0, 2.0);
++    frames.time = Some(start + Duration::from_secs(1));
++    frames.load(0.0, 3.0);
++    frames.time = Some(start + Duration::from_secs(2));
++    frames.update(0.0, 3.0);
++    assert!(!frames.store.has_tile_fades(), "faded in");
++
++    frames.time = Some(start + Duration::from_secs(3));
++    frames.load(0.0, 2.0);
++    for tile in frames.pyramid().rendered() {
++        let fade = tile.fade.unwrap_or_else(|| panic!("{} snapped", tile.tile.id));
++        assert_eq!(tile.tile.id.canonical.z == 2, fade.fade_in, "{}: {fade:?}", tile.tile.id);
++    }
++}
+diff --git a/crates/core/engine/src/tile_store/source_tiles.rs b/crates/core/engine/src/tile_store/source_tiles.rs
+index 0445f83..9fc8c1a 100644
+--- a/crates/core/engine/src/tile_store/source_tiles.rs
++++ b/crates/core/engine/src/tile_store/source_tiles.rs
+@@ -126,6 +126,12 @@ impl Place {
+ /// symbols on once it has run.
+ const FADE_HELD_MARGIN: Duration = Duration::from_millis(50);
+ 
++/// How long a tile the view leaves stays loaded after it stops being ideal,
++/// while a tile that replaces it may still be loading. A region whose tile
++/// hasn't loaded draws the zoom it left, which its parent stand-in finds in
++/// the cover, rather than the background.
++const DEPARTED_TILE_HOLD: Duration = Duration::from_secs(2);
++
+ /// A tile an update renders under one unwrapped id.
+ #[derive(Clone, Debug)]
+ struct Rendered {
+@@ -194,6 +200,9 @@ pub(crate) struct SourceTiles {
+     /// Whether the active world wraps horizontally across the antimeridian.
+     world_wraps: bool,
+     rendered: VecMap<UnwrappedTileID, Rendered>,
++    /// When each tile of the cover that the view no longer wants left it, for
++    /// as long as it stays loaded to stand in for a tile that hasn't loaded.
++    departed: VecMap<DataTileID, Instant>,
+     /// Ideal regions whose search for a stand-in stopped without finding one,
+     /// sorted by id, so coarser ancestors standing in for neighbors don't
+     /// paint over them.
+@@ -232,6 +241,7 @@ impl SourceTiles {
+             cached_count: 0,
+             world_wraps: true,
+             rendered: VecMap::default(),
++            departed: VecMap::default(),
+             occluders: Vec::new(),
+             clip_occluders: Vec::new(),
+             cache_enabled: true,
+@@ -771,6 +781,37 @@ impl SourceTiles {
+             }
+         }
+ 
++        // A vector tile the view leaves stays loaded, in the cover, while a
++        // tile that replaces it may not have loaded yet: the stand-in a region
++        // falls back to is then the zoom it left, which it showed a frame
++        // before, rather than the background. It requests nothing while it
++        // waits. A raster tile fades out to the tile that replaces it instead
++        // (`fade_tiles`), which keeps it in the cover for its fade.
++        let CoverScratch { plan, departing, .. } = scratch;
++        departing.clear();
++        if self.info.kind == TileKind::Geometry {
++            departing.extend(self.cover().map(|tile| tile.id).filter(|id| !plan.is_retained(id)));
++        }
++        for i in 0..departing.len() {
++            let Some(&id) = departing.get(i) else {
++                break;
++            };
++            if !self.tile(&id).is_some_and(Tile::is_renderable) {
++                self.departed.remove(&id);
++                continue;
++            }
++            let Some(now) = parameters.time else {
++                continue;
++            };
++            let since = *self.departed.entry(id).or_insert(now);
++            if now.saturating_duration_since(since) < DEPARTED_TILE_HOLD {
++                plan.retain_optional_tail(id);
++            } else {
++                self.departed.remove(&id);
++            }
++        }
++        let tiles = &self.tiles;
++        self.departed.retain(|id, _| tiles.contains_key(id));
+ 
+         match fade {
+             Some((now, duration)) => fade_tiles(self, now, duration, scratch, ctx),
+diff --git a/crates/core/engine/src/tile_store/source_tiles/cover.rs b/crates/core/engine/src/tile_store/source_tiles/cover.rs
+index 635bc3e..b2a5c0e 100644
+--- a/crates/core/engine/src/tile_store/source_tiles/cover.rs
++++ b/crates/core/engine/src/tile_store/source_tiles/cover.rs
+@@ -37,6 +37,9 @@ pub(super) struct CoverScratch {
+     /// Snapshot of entries left behind from `previously_rendered` for fade-out
+     /// holds, with the time each left the view.
+     pub(super) previously: Vec<(UnwrappedTileID, DataTileID, Option<Instant>)>,
++    /// The cover's tiles the plan no longer retains, which stay loaded while
++    /// they can stand in for tiles that haven't loaded.
++    pub(super) departing: Vec<DataTileID>,
+     /// Snapshot of currently rendered entries during [`fade_tiles`].
+     pub(super) fade_rendered: Vec<(UnwrappedTileID, DataTileID, Option<Instant>, Option<TileFade>)>,
+     /// Snapshot of previously rendered entries during [`fade_tiles`].
+-- 
+2.47.3
+

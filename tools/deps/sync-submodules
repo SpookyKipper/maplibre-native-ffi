@@ -13,6 +13,16 @@ submodule_paths=("$mln_path" third_party/Vulkan-Headers)
 
 cd "$repo_root"
 
+# Changes this fork carries against the pinned commit until a release of mln-rs
+# has them. They are applied to the worktree rather than committed, so the
+# submodule keeps pointing at maplibre/mln-rs and the forced checkout below
+# puts a worktree back on the pinned files before they go on again. Each patch
+# file opens with its reason, and the patches apply in filename order.
+mln_patches=()
+for patch in "$repo_root"/patches/mln-rs/*.patch; do
+  [[ -e "$patch" ]] && mln_patches+=("$patch")
+done
+
 # A local edit in mln-rs stays until the pin changes, when the forced checkout
 # below discards it. Name the files that go with it.
 report_discarded_mln_changes() {
@@ -27,10 +37,52 @@ report_discarded_mln_changes() {
   fi
 }
 
+# The patches overlap, so no single one reverses cleanly on its own once the
+# later ones are on. A sync instead records what it produced: the pinned
+# commit, a hash of the worktree's diff against it, and a hash of the patch
+# list. A worktree that still matches that record is synced; an edit made by
+# hand, or a change to the list, changes the hash and re-syncs.
+mln_stamp_path() {
+  printf '%s/mln-ffi-patches.stamp' "$(git -C "$mln_path" rev-parse --git-dir)"
+}
+
+mln_patch_list_hash() {
+  if ((${#mln_patches[@]})); then
+    cat "${mln_patches[@]}" | git hash-object --stdin
+  else
+    printf '' | git hash-object --stdin
+  fi
+}
+
+mln_state() {
+  printf '%s %s %s\n' \
+    "$(git -C "$mln_path" rev-parse HEAD)" \
+    "$(git -C "$mln_path" diff --binary HEAD | git hash-object --stdin)" \
+    "$(mln_patch_list_hash)"
+}
+
+mln_patched() {
+  local stamp
+  if [[ ! -e "$mln_path/.git" ]]; then
+    return 1
+  fi
+  stamp="$(mln_stamp_path)"
+  [[ -f "$stamp" ]] && [[ "$(cat "$stamp")" == "$(mln_state)" ]]
+}
+
+apply_mln_patches() {
+  local patch
+  for patch in "${mln_patches[@]}"; do
+    git -C "$mln_path" apply "$patch"
+  done
+  mln_state >"$(mln_stamp_path)"
+}
+
 status="$(git submodule status "${submodule_paths[@]}" 2>/dev/null || true)"
 status_count="$(printf '%s\n' "$status" | sed '/^$/d' | wc -l | tr -d ' ')"
 if [[ "$status_count" == "${#submodule_paths[@]}" ]] &&
-  ! grep -qE '^[+-U]' <<<"$status"; then
+  ! grep -qE '^[+-U]' <<<"$status" &&
+  mln_patched; then
   exit 0
 fi
 
@@ -41,3 +93,5 @@ git -c submodule.recurse=false submodule sync "${submodule_paths[@]}"
 # skip them when resolving a git dependency on this repository. --checkout is
 # the opt back in for the builds that do need the source.
 git -c submodule.recurse=false submodule update --init --checkout --force --depth 1 "${submodule_paths[@]}"
+
+apply_mln_patches

@@ -1,0 +1,620 @@
+From 52c8c007fb6a8d4cffb5b05be3c4ad24f552e266 Mon Sep 17 00:00:00 2001
+From: Spooky Kipper <spookykipper@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:53:58 +0000
+Subject: [PATCH 1/2] fix(placement): fade symbols out over the fade duration
+
+A continuous map steps the opacity of its symbols on placement commits by
+the time since the previous one, over the fade duration. Placements ran at
+most once per fade duration, so a symbol that stopped showing stepped by
+the whole of it at once: it disappeared where it should have faded, after a
+fade duration of waiting.
+
+Placements run again as soon as the schedule allows while anything that
+shows is still fading, as they already do while a source holds a tile that
+waits for a placement, so the opacity follows the fade frame by frame. A
+tilted view fades too: only new items wait for placement there.
+
+The frame's `placement_fade` reports how far what shows has faded since it
+began, rather than since the last commit, which placements now restart on
+every frame of a fade; a still map, and one where nothing fades, report 1.
+
+A tile the view leaves stays rendered for its symbols to fade out over the
+fade duration and the placement that moves them on after it, where it
+stayed for two placements, which was less than a fade.
+---
+ crates/core/engine/src/draw/draws.rs          |   4 +-
+ crates/core/engine/src/placement/run.rs       |  23 ++--
+ crates/core/engine/src/placement/schedule.rs  |  37 +++++--
+ .../engine/src/render/orchestrator/style.rs   |   2 +-
+ .../core/engine/src/render/tests/terrain.rs   |   3 +-
+ crates/core/engine/src/source/tests/globe.rs  |   1 +
+ crates/core/engine/src/source/tests/mod.rs    |  32 +++++-
+ .../core/engine/src/source/tests/retention.rs | 100 +++---------------
+ .../engine/src/source/tests/tile_options.rs   |   3 +-
+ .../engine/src/tests/malformed_tile_test.rs   |   2 +-
+ .../engine/src/tile_store/source_tiles.rs     |  30 +++---
+ .../src/tile_store/source_tiles/cover.rs      |   5 +-
+ .../engine/src/tile_store/tile_parameters.rs  |   9 +-
+ crates/plugin-sdk/src/types.rs                |   4 +-
+ 14 files changed, 116 insertions(+), 139 deletions(-)
+
+diff --git a/crates/core/engine/src/draw/draws.rs b/crates/core/engine/src/draw/draws.rs
+index 3253d23..af36fd6 100644
+--- a/crates/core/engine/src/draw/draws.rs
++++ b/crates/core/engine/src/draw/draws.rs
+@@ -90,8 +90,8 @@ pub struct LayerFrame<'a> {
+     /// The frame's time, from the host's clock; `None` in still modes, which
+     /// have no clock and show transitions and animations as ended.
+     pub time_point: Option<Instant>,
+-    /// Fade progress since the last placement commit (`[0.0, 1.0]`, `1.0` in
+-    /// still modes and drapes).
++    /// How far what shows has faded since it began to (`[0.0, 1.0]`, `1.0`
++    /// where nothing fades, and in still modes and drapes).
+     pub placement_fade: f32,
+     /// The shapes the frame's placement tested, while a layer the frame
+     /// draws reads them ([`Evaluation::reads_collision_shapes`]); empty
+diff --git a/crates/core/engine/src/placement/run.rs b/crates/core/engine/src/placement/run.rs
+index 0113406..2de5c9a 100644
+--- a/crates/core/engine/src/placement/run.rs
++++ b/crates/core/engine/src/placement/run.rs
+@@ -3,6 +3,7 @@
+ 
+ use std::any::Any;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use mln_style::layer::{ErasedLayerStyle, layer_type_name};
+ use mln_style::time::Instant;
+@@ -187,6 +188,12 @@ impl Placements {
+         }
+     }
+ 
++    /// How long what shows fades while placement changes it: the map's fade
++    /// duration, or else the style's transition.
++    pub(crate) fn fade_duration(&self) -> Duration {
++        self.controller.fade_duration()
++    }
++
+     /// Begins a frame: no layer places yet.
+     pub(crate) fn begin_frame(&mut self) {
+         self.layers.clear();
+@@ -257,8 +264,12 @@ impl Placements {
+             // says when, rather than asking for frames that would show the
+             // same. In a flat view, new items show soon; a tilted view
+             // places less often, for speed: its new items are mostly far
+-            // away.
+-            let period_override = (prepared.added && view.pitch() == 0.0).then_some(Prepared::SOON);
++            // away. Symbols that show or hide fade over the fade duration
++            // however the view is tilted, and only a placement moves them on,
++            // so a fade that hasn't run its course places on every frame:
++            // stepping them once a fade duration would hide them at once.
++            let fading_out = fading_tiles || self.controller.settling();
++            let period_override = ((prepared.added && view.pitch() == 0.0) || fading_out).then_some(Prepared::SOON);
+             // A placement that didn't record the shapes it tested places
+             // again for a layer that reads them.
+             let unrecorded = self.record_tested && self.controller.placement().tested().is_none();
+@@ -283,7 +294,7 @@ impl Placements {
+             } else if stale {
+                 placed.repaint_at = next_placement_at;
+             }
+-            placed.fade = self.controller.placement().fade(time);
++            placed.fade = self.controller.placement().fade_progress(time);
+         } else {
+             if self.layers.is_empty() {
+                 // Nothing to place: drop the earlier image's placement, so
+@@ -380,12 +391,6 @@ impl Placements {
+         self.controller.placement().collision_index()
+     }
+ 
+-    /// How many placements the renderer has committed, each reset to the
+-    /// empty placement included.
+-    pub(crate) fn commits(&self) -> u64 {
+-        self.controller.commits()
+-    }
+-
+     /// Whether what shows still fades at `now`.
+     pub(crate) fn has_transitions(&self, now: Option<Instant>) -> bool {
+         self.controller.has_transitions(now)
+diff --git a/crates/core/engine/src/placement/schedule.rs b/crates/core/engine/src/placement/schedule.rs
+index c354970..5b76cc4 100644
+--- a/crates/core/engine/src/placement/schedule.rs
++++ b/crates/core/engine/src/placement/schedule.rs
+@@ -90,7 +90,6 @@ impl PlacementInputs {
+ 
+ pub(crate) struct PlacementController {
+     placement: PlacementState,
+-    commits: u64,
+ }
+ 
+ impl Default for PlacementController {
+@@ -102,20 +101,12 @@ impl Default for PlacementController {
+ impl PlacementController {
+     #[must_use]
+     pub(crate) fn new() -> Self {
+-        PlacementController { placement: PlacementState::new_default(), commits: 0 }
++        PlacementController { placement: PlacementState::new_default() }
+     }
+ 
+     /// Commits `placement`.
+     pub(crate) fn set_placement(&mut self, placement: PlacementState) {
+         self.placement = placement;
+-        self.commits += 1;
+-    }
+-
+-    /// How many placements the controller has committed, each reset to the
+-    /// empty placement included.
+-    #[must_use]
+-    pub(crate) fn commits(&self) -> u64 {
+-        self.commits
+     }
+ 
+     /// Whether placing again from `inputs` would change the placement: they
+@@ -141,7 +132,6 @@ impl PlacementController {
+         if changed {
+             self.placement = PlacementState::new_default();
+         }
+-        self.commits += 1;
+         changed
+     }
+ 
+@@ -150,6 +140,21 @@ impl PlacementController {
+         &self.placement
+     }
+ 
++    /// How long what shows fades while placement changes it: the map's fade
++    /// duration, or else the style's transition. The sources keep the tiles a
++    /// fading symbol was placed on for as long.
++    #[must_use]
++    pub(crate) fn fade_duration(&self) -> Duration {
++        self.placement.fade_duration()
++    }
++
++    /// Whether what the placement shows still fades toward what it places,
++    /// which it places again for as soon as the schedule allows.
++    #[must_use]
++    pub(crate) fn settling(&self) -> bool {
++        self.placement.inputs.is_some() && !self.placement.settled
++    }
++
+     pub(crate) fn placement_mut(&mut self) -> &mut PlacementState {
+         &mut self.placement
+     }
+@@ -334,6 +339,16 @@ impl PlacementState {
+         1.0
+     }
+ 
++    /// How far what shows has faded since it began to, from 0 to 1: 1 where
++    /// nothing fades, or where the fade is over.
++    pub(crate) fn fade_progress(&self, now: Option<Instant>) -> f32 {
++        let duration = self.fade_duration();
++        if self.transitions_enabled() && duration > Duration::ZERO {
++            return elapsed(now, self.fade_start_time).div_duration_f32(duration).clamp(0.0, 1.0);
++        }
++        1.0
++    }
++
+     fn fade_duration(&self) -> Duration {
+         match &self.inputs {
+             Some(inputs) if !inputs.fades => Duration::ZERO,
+diff --git a/crates/core/engine/src/render/orchestrator/style.rs b/crates/core/engine/src/render/orchestrator/style.rs
+index 7fde1c8..37b22ee 100644
+--- a/crates/core/engine/src/render/orchestrator/style.rs
++++ b/crates/core/engine/src/render/orchestrator/style.rs
+@@ -814,7 +814,7 @@ impl RenderOrchestrator {
+             global_state: self.global_state.clone(),
+             font_faces: update_parameters.font_faces.clone(),
+             glyph_url: update_parameters.style.glyph_url(),
+-            placement_commits: self.placements.commits(),
++            fade_duration: self.placements.fade_duration(),
+             terrain: self.terrain.cover(),
+         };
+         let style_source = self.sources_by_id[source_idx].clone();
+diff --git a/crates/core/engine/src/render/tests/terrain.rs b/crates/core/engine/src/render/tests/terrain.rs
+index 8c2d03d..6900989 100644
+--- a/crates/core/engine/src/render/tests/terrain.rs
++++ b/crates/core/engine/src/render/tests/terrain.rs
+@@ -5,6 +5,7 @@
+ use std::collections::BTreeSet;
+ use std::ops::Not;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use glam::DVec2;
+ use mln_style::bitmap::PremultipliedImage;
+@@ -290,7 +291,7 @@ impl TerrainLoad {
+             global_state: None,
+             font_faces: None,
+             glyph_url: "",
+-            placement_commits: 0,
++            fade_duration: Duration::from_millis(300),
+             terrain: self.terrain.cover(),
+         };
+         let relayout = std::mem::take(&mut self.relayout);
+diff --git a/crates/core/engine/src/source/tests/globe.rs b/crates/core/engine/src/source/tests/globe.rs
+index 7fd62a5..aaeb0fc 100644
+--- a/crates/core/engine/src/source/tests/globe.rs
++++ b/crates/core/engine/src/source/tests/globe.rs
+@@ -112,6 +112,7 @@ fn globe_blend_relocates_wraps_without_holding_old_wrap_for_fade() {
+     assert!(frames.pyramid().rendered().all(|rendered| rendered.id.wrap == 0));
+ 
+     // Genuinely departing tiles (panning away on the globe) are still held for fade.
++    frames.start_clock();
+     frames.update(0.0, 3.0);
+     assert!(frames.store.has_fading_tiles(), "departing globe tiles should still be held for fade");
+ }
+diff --git a/crates/core/engine/src/source/tests/mod.rs b/crates/core/engine/src/source/tests/mod.rs
+index cfb1c65..fda2d12 100644
+--- a/crates/core/engine/src/source/tests/mod.rs
++++ b/crates/core/engine/src/source/tests/mod.rs
+@@ -14,6 +14,7 @@ mod tile_options;
+ 
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
+ 
+ use mln_style::geo::LatLng;
+ use mln_style::layer::{Layer, LayerStyle};
+@@ -70,7 +71,7 @@ fn tile_parameters(
+         global_state: None,
+         font_faces: None,
+         glyph_url: "glyphs/{fontstack}/{range}.pbf",
+-        placement_commits: 0,
++        fade_duration: Duration::from_millis(300),
+         terrain: None,
+     }
+ }
+@@ -207,6 +208,10 @@ fn requested_tiles(resources: &[Resource]) -> Vec<(u8, u32, u32)> {
+         .collect()
+ }
+ 
++/// How long the placement's fades run in these tests, past which the tiles
++/// the view leaves stop being rendered for their symbols.
++const DEFAULT_FADE_DURATION: Duration = Duration::from_millis(300);
++
+ /// A tiled source of tiles up to zoom 14, drawn with the camera of a map,
+ /// whose tile requests are answered, empty, only when the test says so.
+ struct Frames {
+@@ -219,8 +224,9 @@ struct Frames {
+     layers: Vec<Arc<dyn ErasedEvaluatedLayer>>,
+     prefetch_zoom_delta: u8,
+     latitude: f64,
+-    /// The placements committed before the next update.
+-    placement_commits: u64,
++    /// How long the placement's fades run, which the view's tiles stay rendered
++    /// and loaded for.
++    fade_duration: Duration,
+     /// The time of the next update.
+     time: Option<mln_style::time::Instant>,
+ }
+@@ -264,7 +270,7 @@ impl Frames {
+             layers: kind.layers(),
+             prefetch_zoom_delta: 0,
+             latitude: 0.0,
+-            placement_commits: 0,
++            fade_duration: DEFAULT_FADE_DURATION,
+             time: None,
+         }
+     }
+@@ -296,12 +302,28 @@ impl Frames {
+         let file_source: Arc<dyn FileSource> = Arc::<StubFileSource>::clone(&self.file_source);
+         let mut parameters = self.test.parameters(MapMode::Continuous, Some(file_source));
+         parameters.prefetch_zoom_delta = self.prefetch_zoom_delta;
+-        parameters.placement_commits = self.placement_commits;
++        parameters.fade_duration = self.fade_duration;
+         parameters.time = self.time;
+         let (store, source, layers) = (&mut self.store, self.source.clone(), &self.layers);
+         self.render_source.update(store, source, layers, needs_rendering, false, &parameters);
+     }
+ 
++    /// Starts the update clock, which the holds and fades of these tests run
++    /// on, and returns its time.
++    fn start_clock(&mut self) -> mln_style::time::Instant {
++        let start = crate::tests::start_time();
++        self.time = Some(start);
++        start
++    }
++
++    /// Moves the update clock on by `elapsed` from where it is.
++    fn advance(&mut self, elapsed: Duration) -> mln_style::time::Instant {
++        let start = self.time.unwrap_or_else(crate::tests::start_time);
++        let now = start.checked_add(elapsed).unwrap_or(start);
++        self.time = Some(now);
++        now
++    }
++
+     /// Updates the source at this camera until every tile it asks for has
+     /// loaded.
+     fn load(&mut self, longitude: f64, zoom: f64) {
+diff --git a/crates/core/engine/src/source/tests/retention.rs b/crates/core/engine/src/source/tests/retention.rs
+index c407110..e41d6c7 100644
+--- a/crates/core/engine/src/source/tests/retention.rs
++++ b/crates/core/engine/src/source/tests/retention.rs
+@@ -24,12 +24,12 @@ fn cached_unwanted(frames: &Frames) -> usize {
+     cached.len()
+ }
+ 
+-/// Pans to `longitude` at `zoom` for as long as the tiles the view leaves
+-/// are held for their symbols' fade, so that they go to the cache.
++/// Pans to `longitude` at `zoom` past the longest the tiles the view leaves
++/// stay loaded, so that they go to the cache.
+ fn pan_away(frames: &mut Frames, longitude: f64, zoom: f64) {
+     for _ in 0..3 {
++        frames.advance(Duration::from_secs(3));
+         frames.update(longitude, zoom);
+-        frames.placement_commits += 1;
+     }
+ }
+ 
+@@ -119,97 +119,23 @@ fn a_world_copy_of_a_cached_tile_follows_its_caching_rules() {
+     }
+ }
+ 
+-/// A tile the view leaves is held for its symbols' fade from the update that
+-/// leaves it until two placements have committed since, however many
+-/// updates come in between, and the next update drops it.
++/// A tile the view leaves is rendered for its symbols' fade from the update
++/// that leaves it, over the placement's fade duration and the placement that
++/// moves the symbols on after it, however many updates come in between.
+ #[test]
+-fn a_tile_the_view_leaves_is_held_for_two_placements() {
++fn a_tile_the_view_leaves_is_held_for_its_symbols_fade() {
+     let mut frames = Frames::new("mercator", Size::new(512, 512), 0);
+     frames.layers = super::symbol_layers();
+-    frames.placement_commits = 5;
++    frames.start_clock();
+     frames.load(0.0, 3.0);
+     assert!(!frames.store.has_fading_tiles());
++    frames.advance(Duration::from_millis(100));
+     frames.update(120.0, 3.0);
+     assert!(frames.store.has_fading_tiles(), "held from the update that leaves it");
++    frames.advance(Duration::from_millis(200));
+     frames.update(120.0, 3.0);
+-    assert!(frames.store.has_fading_tiles(), "held while no placement commits");
+-    frames.placement_commits += 1;
++    assert!(frames.store.has_fading_tiles(), "held through the fade");
++    frames.advance(Duration::from_millis(200));
+     frames.update(120.0, 3.0);
+-    assert!(frames.store.has_fading_tiles(), "held after one placement");
+-    frames.placement_commits += 1;
+-    frames.update(120.0, 3.0);
+-    assert!(!frames.store.has_fading_tiles(), "dropped after two");
+-}
+-
+-#[test]
+-fn a_non_placing_source_does_not_hold_departing_tiles_for_fade() {
+-    let mut frames = Frames::new("mercator", Size::new(512, 512), 0);
+-    frames.load(0.0, 3.0);
+-    frames.update(120.0, 3.0);
+-    assert!(!frames.store.has_fading_tiles(), "circle-only sources do not hold departed tiles for placement fade");
+-}
+-
+-/// A raster tile fades in for its layers' fade duration from the update
+-/// that first shows it: from its nearest loaded parent, which stays in the
+-/// cover until the fade ends, or from nothing.
+-#[test]
+-fn a_raster_tile_fades_in_from_its_loaded_parent() {
+-    let mut frames = Frames::of(Tiled::Raster, "mercator", Size::new(512, 512), 0);
+-    let start = crate::tests::start_time();
+-    frames.time = Some(start);
+-    frames.load(0.0, 2.0);
+-    let parents = frames.tiles_at(2);
+-    assert_eq!(4, parents.len(), "the view's tiles at zoom 2");
+-    for tile in frames.pyramid().rendered() {
+-        let fade = tile.fade.expect("a tile that just showed fades");
+-        assert!(fade.fade_in && fade.parent.is_none(), "{}: {fade:?}, with no parent loaded", tile.tile.id);
+-    }
+-    frames.time = Some(start + Duration::from_secs(1));
+-    frames.update(0.0, 2.0);
+-    assert!(!frames.store.has_tile_fades(), "faded in");
+-
+-    let zoomed = start + Duration::from_secs(2);
+-    frames.time = Some(zoomed);
+-    frames.load(0.0, 3.0);
+-    let fades = |frames: &Frames| -> Vec<_> {
+-        frames.pyramid().rendered().map(|tile| (tile.tile.id, tile.fade.expect("a fading tile"))).collect()
+-    };
+-    for (id, fade) in fades(&frames) {
+-        assert_eq!(3, id.canonical.z);
+-        assert!(fade.fade_in, "{id}");
+-        assert_eq!(Duration::ZERO, fade.elapsed, "{id}");
+-        assert!(fade.parent.is_some_and(|parent| id.is_child_of(&parent)), "{id} fades from {:?}", fade.parent);
+-    }
+-
+-    frames.time = Some(zoomed + Duration::from_millis(100));
+-    frames.update(0.0, 3.0);
+-    assert!(fades(&frames).iter().all(|(_, fade)| fade.elapsed == Duration::from_millis(100)));
+-    assert_eq!(parents, frames.tiles_at(2), "the parents stay while their children fade in");
+-
+-    frames.time = Some(zoomed + Duration::from_millis(300));
+-    frames.update(0.0, 3.0);
+-    assert!(!frames.store.has_tile_fades(), "faded in");
+-    assert_eq!(Vec::<CanonicalTileID>::new(), frames.tiles_at(2), "the parents leave the cover");
+-}
+-
+-/// Zoomed back out to tiles that have faded in before, the raster tiles
+-/// rendered meanwhile fade out to them again as they fade back in.
+-#[test]
+-fn zooming_back_out_fades_to_the_parents_again() {
+-    let mut frames = Frames::of(Tiled::Raster, "mercator", Size::new(512, 512), 0);
+-    let start = crate::tests::start_time();
+-    frames.time = Some(start);
+-    frames.load(0.0, 2.0);
+-    frames.time = Some(start + Duration::from_secs(1));
+-    frames.load(0.0, 3.0);
+-    frames.time = Some(start + Duration::from_secs(2));
+-    frames.update(0.0, 3.0);
+-    assert!(!frames.store.has_tile_fades(), "faded in");
+-
+-    frames.time = Some(start + Duration::from_secs(3));
+-    frames.load(0.0, 2.0);
+-    for tile in frames.pyramid().rendered() {
+-        let fade = tile.fade.unwrap_or_else(|| panic!("{} snapped", tile.tile.id));
+-        assert_eq!(tile.tile.id.canonical.z == 2, fade.fade_in, "{}: {fade:?}", tile.tile.id);
+-    }
++    assert!(!frames.store.has_fading_tiles(), "dropped once the fade ran");
+ }
+diff --git a/crates/core/engine/src/source/tests/tile_options.rs b/crates/core/engine/src/source/tests/tile_options.rs
+index f09475c..3db3d24 100644
+--- a/crates/core/engine/src/source/tests/tile_options.rs
++++ b/crates/core/engine/src/source/tests/tile_options.rs
+@@ -6,6 +6,7 @@
+ 
+ use std::collections::BTreeSet;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use mln_style::size::Size;
+ use mln_style::tileset::PartialTileset;
+@@ -73,7 +74,7 @@ fn requested(update: &UpdateParameters, kind: Tiled, tileset: PartialTileset) ->
+         global_state: None,
+         font_faces: None,
+         glyph_url: "glyphs/{fontstack}/{range}.pbf",
+-        placement_commits: 0,
++        fade_duration: Duration::from_millis(300),
+         terrain: None,
+     };
+     let source = kind.source(tileset);
+diff --git a/crates/core/engine/src/tests/malformed_tile_test.rs b/crates/core/engine/src/tests/malformed_tile_test.rs
+index 05fdf3d..d1ca8cc 100644
+--- a/crates/core/engine/src/tests/malformed_tile_test.rs
++++ b/crates/core/engine/src/tests/malformed_tile_test.rs
+@@ -99,7 +99,7 @@ fn load(tile: Vec<u8>, layers: &[Arc<dyn ErasedEvaluatedLayer>]) -> Outcome {
+             global_state: None,
+             font_faces: None,
+             glyph_url: "glyphs/{fontstack}/{range}.pbf",
+-            placement_commits: 0,
++            fade_duration: std::time::Duration::from_millis(300),
+             terrain: None,
+         },
+     );
+diff --git a/crates/core/engine/src/tile_store/source_tiles.rs b/crates/core/engine/src/tile_store/source_tiles.rs
+index 3ef9f6d..0445f83 100644
+--- a/crates/core/engine/src/tile_store/source_tiles.rs
++++ b/crates/core/engine/src/tile_store/source_tiles.rs
+@@ -121,17 +121,18 @@ impl Place {
+     }
+ }
+ 
+-/// How many placements an entry the view leaves stays rendered for: the
+-/// first fades its symbols out and the second ends the fade.
+-const PLACEMENTS_HELD_FOR_FADE: u64 = 2;
++/// How long past the fade duration an entry the view leaves stays rendered for
++/// its symbols to fade out: the fade itself, and the placement that moves the
++/// symbols on once it has run.
++const FADE_HELD_MARGIN: Duration = Duration::from_millis(50);
+ 
+ /// A tile an update renders under one unwrapped id.
+ #[derive(Clone, Debug)]
+ struct Rendered {
+     key: DataTileID,
+-    /// For an entry the view left, held so that its symbols fade out, how
+-    /// many placements had committed when it left.
+-    held_since: Option<u64>,
++    /// For an entry the view left, held while its symbols fade out, the time
++    /// at which it left.
++    held_since: Option<Instant>,
+     /// The time of the continuous update that started rendering the entry,
+     /// since it last did, from which a layer that fades tiles in fades it.
+     shown_since: Option<Instant>,
+@@ -682,7 +683,6 @@ impl SourceTiles {
+         };
+         let is_globe = parameters.view.is_globe();
+         let has_placing_layers = update.layers.iter().any(|layer| layer.entry().places());
+-        let commits = parameters.placement_commits;
+ 
+         scratch.previously_rendered.clear();
+         std::mem::swap(&mut self.rendered, &mut scratch.previously_rendered);
+@@ -742,8 +742,10 @@ impl SourceTiles {
+             self.rendered.insert(id, Rendered { shown_since, fade, ..Rendered::ideal(key) });
+         }
+ 
+-        // An entry the view left stays, held, until enough placements have
+-        // committed since it left, when the source draws any placing layers.
++        // An entry the view left stays rendered while its symbols fade out,
++        // for as long as the placement's fade runs and one placement more
++        // moves them on, when the source draws any placing layers.
++        let fade_held_for = parameters.fade_duration.saturating_add(FADE_HELD_MARGIN);
+         scratch.previously.clear();
+         if has_placing_layers {
+             scratch.previously.extend(
+@@ -759,15 +761,17 @@ impl SourceTiles {
+             let Some(tile) = self.tile(&key).filter(|tile| tile.is_renderable()) else {
+                 continue;
+             };
+-            let held_since = held_since.unwrap_or(commits);
+-            if tile.fades_out() && commits < held_since + PLACEMENTS_HELD_FOR_FADE {
++            let Some(now) = parameters.time else {
++                continue;
++            };
++            let held_since = held_since.unwrap_or(now);
++            if tile.fades_out() && now.saturating_duration_since(held_since) < fade_held_for {
+                 let entry = Rendered { held_since: Some(held_since), ..Rendered::ideal(key) };
+-                // Optional, so that it requests nothing.
+-                scratch.plan.retain_optional_tail(key);
+                 self.rendered.entry(unwrapped).or_insert(entry);
+             }
+         }
+ 
++
+         match fade {
+             Some((now, duration)) => fade_tiles(self, now, duration, scratch, ctx),
+             None => self.rendered.values_mut().for_each(|entry| entry.fade = None),
+diff --git a/crates/core/engine/src/tile_store/source_tiles/cover.rs b/crates/core/engine/src/tile_store/source_tiles/cover.rs
+index bc51b46..635bc3e 100644
+--- a/crates/core/engine/src/tile_store/source_tiles/cover.rs
++++ b/crates/core/engine/src/tile_store/source_tiles/cover.rs
+@@ -34,8 +34,9 @@ pub(super) struct CoverScratch {
+     /// Canonical tiles newly added during `plan_cover` that already received
+     /// `set_style` inline, so finalization does not lay them out a second time.
+     pub(super) newly_added: HashSet<DataTileID>,
+-    /// Snapshot of entries left behind from `previously_rendered` for fade-out holds.
+-    pub(super) previously: Vec<(UnwrappedTileID, DataTileID, Option<u64>)>,
++    /// Snapshot of entries left behind from `previously_rendered` for fade-out
++    /// holds, with the time each left the view.
++    pub(super) previously: Vec<(UnwrappedTileID, DataTileID, Option<Instant>)>,
+     /// Snapshot of currently rendered entries during [`fade_tiles`].
+     pub(super) fade_rendered: Vec<(UnwrappedTileID, DataTileID, Option<Instant>, Option<TileFade>)>,
+     /// Snapshot of previously rendered entries during [`fade_tiles`].
+diff --git a/crates/core/engine/src/tile_store/tile_parameters.rs b/crates/core/engine/src/tile_store/tile_parameters.rs
+index 2a64d13..6d9adde 100644
+--- a/crates/core/engine/src/tile_store/tile_parameters.rs
++++ b/crates/core/engine/src/tile_store/tile_parameters.rs
+@@ -1,4 +1,5 @@
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use mln_style::expression::GlobalStateMap;
+ use mln_style::subdivision_granularity::SubdivisionGranularitySetting;
+@@ -31,10 +32,10 @@ pub(crate) struct TileParameters<'a> {
+     pub(crate) font_faces: Option<Arc<FontFaces>>,
+     /// The style's `glyphs` URL, or "" without one.
+     pub(crate) glyph_url: &'a str,
+-    /// How many placements have committed before the update
+-    /// (`PlacementController::commits`), which the tiles the view leaves
+-    /// stay rendered for while their symbols fade out.
+-    pub(crate) placement_commits: u64,
++    /// How long what shows fades while placement changes it, from the map's
++    /// fade duration or else the style's transition: the symbols of the tiles
++    /// the view leaves fade out over it.
++    pub(crate) fade_duration: Duration,
+     /// The terrain's cover while terrain draws, whose elevation ranges cull
+     /// the sources' covers.
+     pub(crate) terrain: Option<&'a TerrainCover>,
+diff --git a/crates/plugin-sdk/src/types.rs b/crates/plugin-sdk/src/types.rs
+index 2f368a1..d1dce8d 100644
+--- a/crates/plugin-sdk/src/types.rs
++++ b/crates/plugin-sdk/src/types.rs
+@@ -741,8 +741,8 @@ pub struct FrameInfo {
+     pub drape_lit: bool,
+     pub has_ground: bool,
+     pub time_point_ns: Option<i64>,
+-    /// Fade progress since the last placement commit (`[0.0, 1.0]`, `1.0` in
+-    /// still modes and drapes).
++    /// How far what shows has faded since it began to (`[0.0, 1.0]`, `1.0`
++    /// where nothing fades, and in still modes and drapes).
+     pub placement_fade: f32,
+ }
+ 
+-- 
+2.47.3
+
