@@ -46,6 +46,11 @@ def run(command: list[str]) -> None:
         subprocess.run(command, check=True)
     except FileNotFoundError:
         fail(f"{command[0]} is not on PATH; install it with `mise install` first")
+    except subprocess.CalledProcessError as error:
+        fail(
+            f"`{' '.join(command)}` failed with exit status {error.returncode}; "
+            "the messages above it say why"
+        )
 
 
 def sha256(path: pathlib.Path) -> str:
