@@ -38,8 +38,9 @@ this repository: `android-arm64`, `ios-arm64`, `macos-arm64`, `linux-gnu-x64`, â
 One archive per platform is enough for an app that builds for one: a platform's
 archive carries every backend it was configured with (`vulkan;opengl` on
 Android, `metal` on Apple platforms), and the pin records which of them the
-platform defaults to. An app can pick another with
-`hooks.user_defines.maplibre_native_ffi.backend.<os>`.
+platform defaults to. The two defines an app sets are `release_url` here and
+`local_build` for a build on its own disk; the backend is chosen at runtime, not
+in the pubspec.
 
 ## In the app
 
