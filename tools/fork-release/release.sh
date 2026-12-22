@@ -94,14 +94,26 @@ for archive in "${assets[@]}"; do
   }
 done
 
-echo "publishing ${#assets[@]} archive(s) under $tag"
+# gh names no repository for a clone whose remote it has no default for, which
+# it reports as "No default remote repository has been set", so name it here
+# rather than depend on `gh repo set-default` having been run in this checkout.
+url="$(git remote get-url origin 2>/dev/null || true)"
+owner_repo="${url#*github.com[:/]}"
+owner_repo="${owner_repo%.git}"
+if [[ "$url" != *github.com* ]] || [[ "$owner_repo" != */* ]]; then
+  echo "error: origin is not a github.com remote; name the fork with gh repo set-default" >&2
+  exit 1
+fi
+
+echo "publishing ${#assets[@]} archive(s) under $tag on $owner_repo"
 # --target names the commit being released. Without it the tag is created at the
 # default branch, which is a later engine than the one this branch patches, and
 # a `ref:` naming the tag then checks that branch out instead.
-gh release view "$tag" >/dev/null 2>&1 ||
-  gh release create "$tag" --title "$tag" --target "$(git rev-parse HEAD)" \
+gh release view "$tag" --repo "$owner_repo" >/dev/null 2>&1 ||
+  gh release create "$tag" --repo "$owner_repo" --title "$tag" \
+    --target "$(git rev-parse HEAD)" \
     --notes "Patched build of $version: see patches/mln-rs."
-gh release upload "$tag" "${assets[@]}" --clobber
+gh release upload "$tag" "${assets[@]}" --repo "$owner_repo" --clobber
 
 git add -f bindings/dart/hook/native_release.json bindings/dart/pubspec.yaml
 git commit -m "release: pin $version for $tag"
@@ -111,7 +123,7 @@ else
   echo "committed the pin; push it when ready"
 fi
 
-owner_repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+
 branch="$(git rev-parse --abbrev-ref HEAD)"
 cat <<EOF
 
