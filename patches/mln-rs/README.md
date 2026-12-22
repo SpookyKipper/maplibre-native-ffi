@@ -31,6 +31,17 @@ now stays loaded, in the cover and requesting nothing, while a tile that
 replaces it may still be loading; a raster tile keeps fading out to its
 replacement instead.
 
+## 0003 fix(map): fade symbols from the first frame, not the first idle
+
+A continuous map switched its symbol fades on when it first reached idle:
+`UpdateParameters` carried `fades: self.idled`, and a placement's fade duration
+is zero while that is false. A map that never idles — because something keeps
+repainting, or a source never finishes loading — therefore never faded a symbol
+at all, which looks exactly like the placement fixes not being there: labels
+step and pop. The map's mode decides it now: a continuous map fades from its
+first frame, while a still image or a tile-mode map still draws at once, which
+is what those capture.
+
 ## Checks run
 
 `cargo check -p mln-rs --all-targets` and `cargo test -p mln-rs-engine --lib` at

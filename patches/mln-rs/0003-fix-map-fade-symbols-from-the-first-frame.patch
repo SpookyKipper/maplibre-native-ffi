@@ -1,0 +1,58 @@
+From b6b54cf1bd56a12c051df66af5da8a94e95ffa3f Mon Sep 17 00:00:00 2001
+From: Spooky Kipper <spookykipper@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:32:04 +0000
+Subject: [PATCH] fix(map): fade symbols from the first frame, not the first
+ idle
+
+A continuous map switches its symbol fades on when it first reaches idle:
+UpdateParameters carries `fades: self.idled`, and a placement's fade
+duration is zero while that is false. A map that never idles, because
+something keeps repainting or a source never finishes, therefore never fades
+a symbol in or out: labels pop, which is what building an engine with the
+placement fixes and still seeing them step looks like.
+
+The map's mode decides it instead. A continuous map fades from its first
+frame; a still image or a tile-mode map still draws at once, which is what
+they capture.
+---
+ crates/core/engine/src/map/map.rs | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/crates/core/engine/src/map/map.rs b/crates/core/engine/src/map/map.rs
+index ce2dfa5..f4533c4 100644
+--- a/crates/core/engine/src/map/map.rs
++++ b/crates/core/engine/src/map/map.rs
+@@ -99,8 +99,6 @@ pub struct Map {
+     scale_factor: f64,
+     cross_source_collisions: bool,
+     fade_duration: Option<Duration>,
+-    /// Whether the map went idle once: until it does, nothing fades.
+-    idled: bool,
+     unused_style_image_policy: UnusedStyleImagePolicy,
+     /// How the map draws its terrain.
+     terrain: TerrainOptions,
+@@ -280,7 +278,6 @@ impl Map {
+             scale_factor,
+             cross_source_collisions: map_options.cross_source_collisions,
+             fade_duration: map_options.fade_duration,
+-            idled: false,
+             unused_style_image_policy: map_options.unused_style_image_policy,
+             terrain: map_options.terrain,
+             elevation: None,
+@@ -786,7 +783,6 @@ impl Map {
+                 && self.repaint_at.is_none()
+                 && update_id == self.update_id
+             {
+-                self.idled = true;
+                 self.emit(MapEvent::Idle);
+             }
+         } else if self.renderer_fully_loaded && still_image.is_some() && still_image == self.pending_still_image() {
+@@ -855,7 +851,7 @@ impl Map {
+             update_id: self.update_id,
+             cross_source_collisions: self.cross_source_collisions,
+             fade_duration: self.fade_duration,
+-            fades: self.idled,
++            fades: self.mode == MapMode::Continuous,
+             terrain: self.terrain,
+             elevation: self.elevation.clone(),
+             tile_lod_zoom_tolerance: self.tile.lod_zoom_tolerance,
