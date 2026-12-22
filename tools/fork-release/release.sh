@@ -48,12 +48,22 @@ done
 # build without one is a build of the engine unpatched. Both patches touch the
 # source's tiles, which is the file they are checked by.
 patched_path="crates/core/engine/src/tile_store/source_tiles.rs"
+# A worktree that is missing, or that is still on the pinned files, carries
+# none of the patches.
+mln_patched() {
+  [[ -e third_party/mln-rs/.git ]] &&
+    ! git -C third_party/mln-rs diff --quiet HEAD -- "$patched_path"
+}
+
 echo "checking that patches/mln-rs is applied"
-if git -C third_party/mln-rs diff --quiet HEAD -- "$patched_path"; then
+if ! mln_patched; then
+  # The deps provider runs this same script, but only `mise deps`, `mise run`
+  # and `mise exec` reach it: `mise install` skips every provider when no tool
+  # changed, which leaves the submodule on the pinned files.
   echo "syncing the submodule worktree, which applies patches/mln-rs"
-  mise install
-  if git -C third_party/mln-rs diff --quiet HEAD -- "$patched_path"; then
-    echo "error: the patches are not on third_party/mln-rs; run mise install, then retry" >&2
+  "$root/tools/deps/sync-submodules"
+  if ! mln_patched; then
+    echo "error: the patches are not on third_party/mln-rs; run tools/deps/sync-submodules, then retry" >&2
     exit 1
   fi
 fi
